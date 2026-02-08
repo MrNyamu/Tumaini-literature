@@ -1,213 +1,339 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
+import { Book, BookImage } from "@prisma/client";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import * as z from "zod";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  CardFooter,
+} from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Form,
+  FormControl,
+  FormField,
+  FormItem,
+  FormLabel,
+  FormMessage,
+} from "@/components/ui/form";
+import { Badge } from "@/components/ui/badge";
+import { Trash2, Upload, ImageIcon, Star, Loader2 } from "lucide-react";
+import { addBook, updateBook } from "@/lib/actions/book.actions";
+import { useToast } from "../hooks/use-toast";
+
+const bookFormSchema = z.object({
+  title: z.string().min(3, "Title must be at least 3 characters"),
+  author: z.string().min(3, "Author must be at least 3 characters"),
+  description: z.string().min(10, "Description must be at least 10 characters"),
+  price: z.coerce.number().min(0, "Price must be a positive number"),
+  stock: z.coerce.number().min(0, "Stock must be a positive number"),
+});
+
+type BookFormValues = z.infer<typeof bookFormSchema>;
 
 interface BookFormProps {
-  book?: {
-    id: string;
-    title: string;
-    author: string;
-    description: string;
-    price: number;
-    stock: number;
-    imagePath: string | null;
-  };
+  book?: Book & { images: BookImage[] };
 }
 
 export function BookForm({ book }: BookFormProps) {
   const router = useRouter();
-  const [saving, setSaving] = useState(false);
+  const { toast } = useToast();
+  const [isPending, startTransition] = useTransition();
+  const [images, setImages] = useState<Partial<BookImage>[]>(book?.images || []);
   const [uploading, setUploading] = useState(false);
-  const [imagePath, setImagePath] = useState(book?.imagePath || "");
-  const [error, setError] = useState("");
 
-  async function handleImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const form = useForm<BookFormValues>({
+    resolver: zodResolver(bookFormSchema),
+    defaultValues: {
+      title: book?.title || "",
+      author: book?.author || "",
+      description: book?.description || "",
+      price: book?.price || 0,
+      stock: book?.stock || 0,
+    },
+  });
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    e.preventDefault();
+    const files = e.target.files;
+    if (!files) return;
 
     setUploading(true);
-    const formData = new FormData();
-    formData.append("file", file);
+    const newImages: Partial<BookImage>[] = [];
 
-    try {
-      const res = await fetch("/api/upload", {
-        method: "POST",
-        body: formData,
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setImagePath(data.path);
-      } else {
-        setError(data.error || "Upload failed");
+    for (const file of Array.from(files)) {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      try {
+        const res = await fetch("/api/upload", {
+          method: "POST",
+          body: formData,
+        });
+        const data = await res.json();
+        if (res.ok) {
+          newImages.push({
+            imagePath: data.path,
+            isPrimary: images.length === 0 && newImages.length === 0,
+            altText: form.getValues("title"),
+            sortOrder: images.length + newImages.length,
+          });
+        } else {
+          toast({
+            title: "Upload Failed",
+            description: data.error || "An unknown error occurred.",
+            variant: "destructive",
+          });
+        }
+      } catch (error) {
+        toast({
+          title: "Upload Error",
+          description: "Failed to upload image. Please try again.",
+          variant: "destructive",
+        });
       }
-    } catch {
-      setError("Upload failed");
-    } finally {
-      setUploading(false);
     }
-  }
 
-  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    setSaving(true);
-    setError("");
+    setImages((prev) => [...prev, ...newImages]);
+    setUploading(false);
+  };
 
-    const formData = new FormData(e.currentTarget);
-    const payload = {
-      title: formData.get("title") as string,
-      author: formData.get("author") as string,
-      description: formData.get("description") as string,
-      price: parseFloat(formData.get("price") as string),
-      stock: parseInt(formData.get("stock") as string),
-      imagePath: imagePath || null,
-    };
+  const setAsPrimary = (index: number) => {
+    setImages(
+      images.map((img, i) => ({
+        ...img,
+        isPrimary: i === index,
+      }))
+    );
+  };
 
-    try {
-      const url = book ? `/api/books/${book.id}` : "/api/books";
-      const method = book ? "PUT" : "POST";
-      const res = await fetch(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+  const removeImage = (index: number) => {
+    const newImages = images.filter((_, i) => i !== index);
+    // If the primary image is removed, set the first one as the new primary
+    if (newImages.length > 0 && !newImages.some(img => img.isPrimary)) {
+      newImages[0].isPrimary = true;
+    }
+    setImages(newImages);
+  };
 
-      if (res.ok) {
+  const onSubmit = async (values: BookFormValues) => {
+    startTransition(async () => {
+      try {
+        const imagePath = images.find(img => img.isPrimary)?.imagePath || images[0]?.imagePath || null;
+        
+        if (book) {
+          await updateBook({
+            id: book.id,
+            ...values,
+            imagePath,
+            images,
+          });
+          toast({ title: "Book Updated", description: "The book has been successfully updated." });
+        } else {
+          await addBook({
+            ...values,
+            imagePath,
+            images,
+          });
+          toast({ title: "Book Added", description: "The new book has been successfully added." });
+        }
         router.push("/admin/books");
         router.refresh();
-      } else {
-        const data = await res.json();
-        setError(data.error || "Failed to save book");
+      } catch (error) {
+        toast({
+          title: "Error",
+          description: "Something went wrong. Please try again.",
+          variant: "destructive",
+        });
       }
-    } catch {
-      setError("Network error");
-    } finally {
-      setSaving(false);
-    }
-  }
+    });
+  };
 
   return (
-    <form onSubmit={handleSubmit} className="max-w-2xl space-y-6">
-      {error && (
-        <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg">
-          {error}
-        </div>
-      )}
-
-      {/* Image Upload */}
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          Book Cover Image
-        </label>
-        <div className="flex items-start gap-4">
-          {imagePath && (
-            <div className="relative w-24 h-32 bg-gray-100 rounded overflow-hidden">
-              <Image
-                src={imagePath}
-                alt="Cover"
-                fill
-                className="object-cover"
-              />
-            </div>
-          )}
-          <div>
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleImageUpload}
-              className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:bg-primary-50 file:text-primary-700 hover:file:bg-primary-100"
-            />
-            {uploading && (
-              <p className="text-sm text-gray-500 mt-1">Uploading...</p>
-            )}
+    <Form {...form}>
+      <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-8">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+          <div className="lg:col-span-2 space-y-8">
+            <Card>
+              <CardHeader>
+                <CardTitle>Book Details</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <FormField
+                  control={form.control}
+                  name="title"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Title</FormLabel>
+                      <FormControl>
+                        <Input placeholder="e.g. The River and the Source" {...field} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="author"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Author</FormLabel>
+                      <FormControl>
+                        <Input placeholder="e.g. Margaret A. Ogola" {...field} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="description"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Description</FormLabel>
+                      <FormControl>
+                        <Textarea
+                          placeholder="A detailed description of the book..."
+                          className="resize-none"
+                          rows={6}
+                          {...field}
+                        />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader>
+                <CardTitle>Pricing and Stock</CardTitle>
+              </CardHeader>
+              <CardContent className="grid sm:grid-cols-2 gap-4">
+                <FormField
+                  control={form.control}
+                  name="price"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Price (KES)</FormLabel>
+                      <FormControl>
+                        <Input type="number" placeholder="e.g. 999.99" {...field} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <FormField
+                  control={form.control}
+                  name="stock"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Stock</FormLabel>
+                      <FormControl>
+                        <Input type="number" placeholder="e.g. 100" {...field} />
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              </CardContent>
+            </Card>
+          </div>
+          <div className="space-y-8">
+            <Card>
+              <CardHeader>
+                <CardTitle>Book Images</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid gap-4">
+                  <div className="grid grid-cols-3 gap-2">
+                    {images.map((image, index) => (
+                      <div key={index} className="relative group aspect-square">
+                        <Image
+                          src={image.imagePath!}
+                          alt={`Book image ${index + 1}`}
+                          fill
+                          className="object-cover rounded-md"
+                        />
+                        <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="icon"
+                            className="h-7 w-7"
+                            onClick={() => removeImage(index)}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="icon"
+                            className="h-7 w-7 ml-1"
+                            onClick={() => setAsPrimary(index)}
+                          >
+                            <Star className={`h-4 w-4 ${image.isPrimary ? 'text-yellow-400 fill-yellow-400' : ''}`} />
+                          </Button>
+                        </div>
+                        {image.isPrimary && (
+                          <Badge className="absolute top-1 right-1">Primary</Badge>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="relative border-2 border-dashed border-muted-foreground/50 rounded-lg p-6 flex flex-col items-center justify-center text-center">
+                    {uploading ? (
+                      <Loader2 className="h-8 w-8 animate-spin text-primary" />
+                    ) : (
+                      <Upload className="h-8 w-8 text-muted-foreground" />
+                    )}
+                    <Label htmlFor="image-upload" className="mt-4 text-sm font-medium text-primary cursor-pointer">
+                      Click to upload or drag and drop
+                    </Label>
+                    <p className="text-xs text-muted-foreground mt-1">PNG, JPG, GIF up to 10MB</p>
+                    <Input 
+                      id="image-upload" 
+                      type="file" 
+                      multiple 
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      onChange={handleImageUpload}
+                      disabled={uploading}
+                    />
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
           </div>
         </div>
-      </div>
-
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          Title
-        </label>
-        <input
-          name="title"
-          defaultValue={book?.title}
-          required
-          className="w-full border rounded-lg px-4 py-2 focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-        />
-      </div>
-
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          Author
-        </label>
-        <input
-          name="author"
-          defaultValue={book?.author}
-          required
-          className="w-full border rounded-lg px-4 py-2 focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-        />
-      </div>
-
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">
-          Description
-        </label>
-        <textarea
-          name="description"
-          defaultValue={book?.description}
-          required
-          rows={5}
-          className="w-full border rounded-lg px-4 py-2 focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-        />
-      </div>
-
-      <div className="grid grid-cols-2 gap-4">
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Price (KES)
-          </label>
-          <input
-            name="price"
-            type="number"
-            step="0.01"
-            min="0"
-            defaultValue={book?.price}
-            required
-            className="w-full border rounded-lg px-4 py-2 focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-          />
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Stock Count
-          </label>
-          <input
-            name="stock"
-            type="number"
-            min="0"
-            defaultValue={book?.stock ?? 0}
-            required
-            className="w-full border rounded-lg px-4 py-2 focus:ring-2 focus:ring-primary-500 focus:border-primary-500"
-          />
-        </div>
-      </div>
-
-      <div className="flex gap-3">
-        <button
-          type="submit"
-          disabled={saving}
-          className="bg-primary-600 text-white px-6 py-2 rounded-lg hover:bg-primary-700 disabled:opacity-50"
-        >
-          {saving ? "Saving..." : book ? "Update Book" : "Add Book"}
-        </button>
-        <button
-          type="button"
-          onClick={() => router.back()}
-          className="border px-6 py-2 rounded-lg hover:bg-gray-50"
-        >
-          Cancel
-        </button>
-      </div>
-    </form>
+        <Card>
+          <CardFooter className="flex justify-end gap-2 p-4">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => router.back()}
+              disabled={isPending}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={isPending || uploading}>
+              {isPending ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : null}
+              {book ? "Update Book" : "Add Book"}
+            </Button>
+          </CardFooter>
+        </Card>
+      </form>
+    </Form>
   );
 }
